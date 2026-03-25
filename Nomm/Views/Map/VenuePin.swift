@@ -1,27 +1,32 @@
 import SwiftUI
 import MapKit
 
-// MARK: - Unified pin data model (both states share this)
+// MARK: - Unified pin data model
 
 struct AnnotatedVenuePin: Identifiable, Equatable {
-    let id: String                        // stable string key for dedup
+    let id: String
     let coordinate: CLLocationCoordinate2D
     let venueName: String
     let venueAddress: String?
-    let googlePlaceId: String?            // nil for orphaned captures without Google data
-    let pins: [CapturePin]               // empty = uncaptured; newest first
-    var photoUrl: String?                 // resolved photo URL (Supabase CDN)
-    let rating: Double?
-    let priceLevel: Int?
+    let pins: [CapturePin]
+    var photoUrl: String? = nil
+    var categoryLabel: String? = nil  // "Cafe", "Bar", etc. — from MapKit
 
     var isCaptured: Bool { !pins.isEmpty }
     var venueId: UUID? { pins.first?.venueId }
 
-    /// Priority: capture photo → venue photo → spot photo
+    /// Priority: capture photo → venue photo
     var displayPhotoUrl: String? {
-        pins.first(where: { $0.photoUrl != nil })?.photoUrl
-            ?? pins.first?.venuePhotoUrl
-            ?? photoUrl
+        pins.first(where: { $0.photoUrl != nil })?.photoUrl ?? photoUrl
+    }
+
+    /// Category-aware emoji: cafe=☕, bar=🍸, bakery=🧁, etc.
+    /// Falls back to capture's emoji rating if it's a non-numeric emoji.
+    var displayEmoji: String {
+        if let rating = pins.first?.emojiRating, Int(rating) == nil {
+            return rating  // user picked a custom emoji
+        }
+        return VenueEmoji.emoji(forLabel: categoryLabel)
     }
 
     static func == (lhs: AnnotatedVenuePin, rhs: AnnotatedVenuePin) -> Bool {
@@ -32,7 +37,7 @@ struct AnnotatedVenuePin: Identifiable, Equatable {
     }
 }
 
-// MARK: - The pin component (renders both states)
+// MARK: - The pin component
 
 struct VenuePin: View {
     let annotation: AnnotatedVenuePin
@@ -41,20 +46,59 @@ struct VenuePin: View {
     let onTap: () -> Void
 
     @State private var pinScale: CGFloat = 0.5
+    @State private var pulseScale: CGFloat = 1.0
+    @State private var pulseOpacity: CGFloat = 0.7
+
+    /// Most recent capture within 24 hours
+    private var isFresh: Bool {
+        annotation.pins.first.map { Date().timeIntervalSince($0.visitedAt) < 86_400 } ?? false
+    }
+
+    /// Most recent capture within 1 hour
+    private var isHot: Bool {
+        annotation.pins.first.map { Date().timeIntervalSince($0.visitedAt) < 3_600 } ?? false
+    }
 
     var body: some View {
         VStack(spacing: 4) {
-            HStack(spacing: -16) {
-                VenueCircle(photoUrl: annotation.displayPhotoUrl)
-                if annotation.isCaptured {
-                    AvatarStack(pins: annotation.pins, groups: groups)
+            ZStack {
+                // Pulse ring for fresh pins
+                if isFresh {
+                    Circle()
+                        .strokeBorder(isHot ? Color.nommOrange : Color.nommOrange.opacity(0.5),
+                                      lineWidth: isHot ? 2.5 : 1.5)
+                        .frame(width: 68, height: 68)
+                        .scaleEffect(pulseScale)
+                        .opacity(pulseOpacity)
+                        .onAppear {
+                            withAnimation(
+                                .easeOut(duration: 1.4).repeatForever(autoreverses: false)
+                            ) {
+                                pulseScale = 1.55
+                                pulseOpacity = 0
+                            }
+                        }
                 }
+
+                HStack(spacing: -16) {
+                    VenueCircle(
+                        photoUrl: annotation.displayPhotoUrl,
+                        emoji: annotation.displayEmoji,
+                        isHot: isHot
+                    )
+                    if annotation.isCaptured {
+                        AvatarStack(pins: annotation.pins, groups: groups)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.68), in: Capsule())
+                .shadow(color: isHot ? Color.nommOrange.opacity(0.4) : .black.opacity(0.45),
+                        radius: isHot ? 10 : 6, x: 0, y: 3)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
-            .background(.black.opacity(0.68), in: Capsule())
-            .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 3)
             .contentShape(Capsule())
+            .accessibilityLabel("\(annotation.venueName), \(annotation.pins.count) captures")
+            .accessibilityAddTraits(.isButton)
             .onTapGesture { nommHaptic(.light); onTap() }
             .contextMenu {
                 Button {
@@ -101,7 +145,7 @@ struct VenuePin: View {
         }
         .scaleEffect(pinScale)
         .onAppear {
-            let delay = Double(min(staggerIndex, 20)) * 0.05 // 50ms stagger, cap at 1s
+            let delay = Double(min(staggerIndex, 20)) * 0.05
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
                     pinScale = 1.0
@@ -111,10 +155,12 @@ struct VenuePin: View {
     }
 }
 
-// MARK: - Venue circle (48pt, orange ring, cached image or emoji fallback)
+// MARK: - Venue circle (48pt, orange ring, photo or emoji)
 
 private struct VenueCircle: View {
     let photoUrl: String?
+    let emoji: String
+    var isHot: Bool = false
     private let diameter: CGFloat = 48
 
     var body: some View {
@@ -122,16 +168,18 @@ private struct VenueCircle: View {
             Circle().fill(Color(.systemGray5))
             if let urlStr = photoUrl, let url = URL(string: urlStr) {
                 CachedAsyncImage(url: url, diameter: diameter) {
-                    Text("\u{1F374}").font(.system(size: 20))
+                    Text(emoji).font(.system(size: 22))
                 }
             } else {
-                // No photo URL at all — show emoji immediately, no shimmer
-                Text("\u{1F374}").font(.system(size: 20))
+                Text(emoji).font(.system(size: 22))
             }
         }
         .frame(width: diameter, height: diameter)
         .clipShape(Circle())
-        .overlay(Circle().strokeBorder(Color.nommOrange, lineWidth: 2.5))
+        .overlay(Circle().strokeBorder(
+            isHot ? Color.nommOrange : Color.nommOrange.opacity(0.7),
+            lineWidth: isHot ? 3.5 : 2.5
+        ))
         .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 2)
     }
 }
@@ -150,7 +198,7 @@ private struct AvatarStack: View {
     enum StackItem { case avatar(CapturePin); case overflow(Int) }
 
     var body: some View {
-        HStack(spacing: -13) { // 35% overlap of 38pt avatars
+        HStack(spacing: -13) {
             ForEach(Array(displayItems.enumerated()), id: \.offset) { index, item in
                 switch item {
                 case .avatar(let pin):
@@ -166,7 +214,7 @@ private struct AvatarStack: View {
     private func avatarView(pin: CapturePin) -> some View {
         let ringColor = groupRingColor(for: pin)
         ZStack {
-            Circle().fill(ringColor).frame(width: 42, height: 42) // 38pt avatar + 2pt ring
+            Circle().fill(ringColor).frame(width: 42, height: 42)
             if let urlString = pin.avatarUrl, let url = URL(string: urlString) {
                 CachedAsyncImage(url: url, diameter: 38) {
                     initialsCircle(username: pin.username, diameter: 38)

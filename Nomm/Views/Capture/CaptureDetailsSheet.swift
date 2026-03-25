@@ -1,7 +1,7 @@
 import SwiftUI
+import MapKit
 
-private let noteLimit    = 40
-private let defaultEmojis = ["🔥", "😋", "💀", "🤑"]
+private let noteLimit = 40
 
 struct CaptureDetailsSheet: View {
     let selection: VenueSelection
@@ -9,176 +9,112 @@ struct CaptureDetailsSheet: View {
     let username: String
     let avatarUrl: String?
     let groups: [GroupDTO]
+    var userLocation: CLLocationCoordinate2D? = nil
     let onCapture: (CapturePin) -> Void
 
     @StateObject private var viewModel = CaptureViewModel()
-    @EnvironmentObject private var authViewModel: AuthViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedEmoji: String? = nil
-    @State private var emojiScales: [String: CGFloat] = [:]
+    @State private var bitesRating = 0
     @State private var note = ""
     @State private var isExpanded = false
-    @State private var detent: PresentationDetent = .medium
-    @State private var showError = false
-    @State private var showEmojiKeyboard = false
-    // Computed once on appear — prevents re-sorting on every keystroke
-    @State private var pickerEmojis: [String] = defaultEmojis
-    // Photo states
+    @State private var detent: PresentationDetent = .height(240)
     @State private var selectedPhoto: UIImage? = nil
     @State private var showImagePicker = false
     @State private var pendingPhoto: UIImage? = nil
     @State private var showModerationError = false
+    @State private var rateLimitMessage: String? = nil
+    @State private var showError = false
+    @State private var showSuccess = false
+    @State private var celebrationScale: CGFloat = 0.3
+    @State private var celebrationOpacity: CGFloat = 0
+    @State private var capturedPin: CapturePin? = nil
 
-    // Non-nil when the selected emoji came from the keyboard (not in the row)
-    private var customSelectedEmoji: String? {
-        guard let e = selectedEmoji, !pickerEmojis.contains(e) else { return nil }
-        return e
+    private var isNearby: Bool {
+        guard let loc = userLocation else { return true } // allow if location unknown
+        return selection.coordinate.distance(to: loc) <= CaptureViewModel.maxCaptureDistance
     }
 
-    private func buildPickerEmojis() -> [String] {
-        let history = authViewModel.currentUser?.emojiHistory ?? []
-        var freq: [String: Int] = [:]
-        for e in history { freq[e, default: 0] += 1 }
-        let sorted = freq.sorted { l, r in
-            l.value != r.value ? l.value > r.value : l.key < r.key
-        }.map(\.key)
-        var result = Array(sorted.prefix(4))
-        for d in defaultEmojis where result.count < 4 && !result.contains(d) {
-            result.append(d)
-        }
-        return result
+    private var captureDisabled: Bool {
+        viewModel.isSubmitting || rateLimitMessage != nil || !isNearby
+    }
+
+    private var tooFarMessage: String? {
+        guard !isNearby, let loc = userLocation else { return nil }
+        let dist = selection.coordinate.distance(to: loc)
+        let text = dist < 1000
+            ? String(format: "%.0f m away", dist)
+            : String(format: "%.1f km away", dist / 1000)
+        return "You're \(text) — get closer to capture"
     }
 
     var body: some View {
-        ScrollView {
+        ZStack {
             VStack(spacing: 0) {
-                // Venue name
-                Text(selection.displayName)
+                // ── Header ──────────────────────────────────────────────────────
+                Text(selection.name)
                     .font(.system(size: 22, weight: .black, design: .rounded))
                     .multilineTextAlignment(.center)
-                    .padding(.top, 32)
+                    .padding(.top, 24)
                     .padding(.horizontal, 24)
 
-                Text("How was it?")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 4)
-                    .padding(.bottom, 28)
-
-                // ── Emoji picker ─────────────────────────────────────────────
-                HStack(spacing: 8) {
-                    ForEach(pickerEmojis, id: \.self) { emoji in
-                        Button {
-                            let wasSelected = selectedEmoji == emoji
-                            selectedEmoji = wasSelected ? nil : emoji
-                            nommHaptic(.light)
-                            if !wasSelected { bounceEmoji(emoji) }
-                        } label: {
-                            Text(emoji)
-                                .font(.system(size: 32))
-                                .scaleEffect(emojiScales[emoji] ?? 1.0)
-                                .frame(width: 52, height: 52)
-                                .background(
-                                    selectedEmoji == emoji
-                                        ? Color.nommOrange.opacity(0.18)
-                                        : Color(.tertiarySystemBackground)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 14))
-                                .overlay {
-                                    if selectedEmoji == emoji {
-                                        RoundedRectangle(cornerRadius: 14)
-                                            .strokeBorder(Color.nommOrange, lineWidth: 2)
-                                    }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // + button — shows selected custom emoji if one is active
-                    Button {
-                        if customSelectedEmoji != nil {
-                            selectedEmoji = nil
-                        } else {
-                            nommHaptic(.light)
-                            detent = .large
-                            // Small delay lets the sheet expand before the keyboard requests focus
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                showEmojiKeyboard = true
-                            }
-                        }
-                    } label: {
-                        Group {
-                            if let emoji = customSelectedEmoji {
-                                Text(emoji)
-                                    .font(.system(size: 32))
-                                    .scaleEffect(emojiScales[emoji] ?? 1.0)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 20, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: 52, height: 52)
-                        .background(
-                            customSelectedEmoji != nil
-                                ? Color.nommOrange.opacity(0.18)
-                                : Color(.tertiarySystemBackground)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .overlay {
-                            if customSelectedEmoji != nil {
-                                RoundedRectangle(cornerRadius: 14)
-                                    .strokeBorder(Color.nommOrange, lineWidth: 2)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 28)
-
-                // ── Expanded content (note + photo) ────────────────────────
-                if isExpanded {
-                    VStack(alignment: .leading, spacing: 20) {
-                        // Note field
-                        VStack(alignment: .leading, spacing: 6) {
-                            ZStack(alignment: .topLeading) {
-                                if note.isEmpty {
-                                    Text("Say something…")
-                                        .foregroundStyle(.tertiary)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 8)
-                                }
-                                TextEditor(text: $note)
-                                    .frame(minHeight: 72)
-                                    .scrollContentBackground(.hidden)
-                            }
-                            .padding(12)
-                            .background(Color(.tertiarySystemBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                            Text("\(noteLimit - note.count) left")
-                                .font(.caption2)
-                                .foregroundStyle(note.count > noteLimit - 5 ? Color.nommOrange : Color.secondary)
-                        }
-
-                        // Photo picker
-                        photoSection
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                // ── Hint when no emoji selected ───────────────────────────
-                if selectedEmoji == nil && !viewModel.isSubmitting {
-                    Text("Pick an emoji to capture")
+                if let msg = rateLimitMessage {
+                    Label(msg, systemImage: "clock")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.nommOrange.opacity(0.7))
-                        .padding(.bottom, 4)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                } else if let msg = tooFarMessage {
+                    Label(msg, systemImage: "location.slash")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 6)
                 }
 
-                // ── Capture button ─────────────────────────────────────────
+                // ── Expanded details ────────────────────────────────────────────
+                if isExpanded {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            // Bites rating
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Rate it")
+                                    .font(.subheadline.weight(.semibold))
+                                BitesSelector(rating: $bitesRating)
+                            }
+
+                            // Note
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .topLeading) {
+                                    if note.isEmpty {
+                                        Text("Quick note...")
+                                            .foregroundStyle(.tertiary)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 8)
+                                    }
+                                    TextEditor(text: $note)
+                                        .frame(minHeight: 52)
+                                        .scrollContentBackground(.hidden)
+                                }
+                                .padding(12)
+                                .background(Color(.tertiarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                                Text("\(noteLimit - note.count) left")
+                                    .font(.caption2)
+                                    .foregroundStyle(note.count > noteLimit - 10 ? Color.nommOrange : .secondary)
+                            }
+
+                            // Photo
+                            photoSection
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                Spacer(minLength: 0)
+
+                // ── Capture button ──────────────────────────────────────────────
                 Button {
                     nommHaptic()
                     capture()
@@ -187,84 +123,84 @@ struct CaptureDetailsSheet: View {
                         if viewModel.isSubmitting {
                             ProgressView().tint(.white)
                         } else {
-                            Text("Capture")
-                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                            HStack(spacing: 6) {
+                                Text("Capture")
+                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                if isNearby { Text("📍") }
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 56)
-                    .background(selectedEmoji != nil ? Color.nommOrange : Color.nommOrange.opacity(0.35))
+                    .frame(height: 54)
+                    .background(captureDisabled ? Color.nommOrange.opacity(0.35) : Color.nommOrange)
                     .foregroundStyle(.white)
                     .clipShape(Capsule())
-                    .shadow(color: selectedEmoji != nil ? Color.nommOrange.opacity(0.4) : .clear, radius: 10, x: 0, y: 4)
+                    .shadow(color: Color.nommOrange.opacity(0.4), radius: 10, x: 0, y: 4)
                 }
                 .buttonStyle(.plain)
-                .disabled(viewModel.isSubmitting || selectedEmoji == nil)
+                .disabled(captureDisabled)
                 .padding(.horizontal, 20)
-                .padding(.bottom, 14)
 
-                // Photo + note quick actions (more prominent than hidden toggle)
+                // ── Add details toggle ──────────────────────────────────────────
                 if !isExpanded {
-                    HStack(spacing: 12) {
-                        Button {
-                            nommHaptic(.light)
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
-                                isExpanded = true
-                            }
-                            detent = .large
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "text.bubble")
-                                Text("Add note")
-                            }
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(Color(.secondarySystemBackground))
-                            .clipShape(Capsule())
+                    Button {
+                        nommHaptic(.light)
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
+                            isExpanded = true
                         }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            nommHaptic(.light)
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
-                                isExpanded = true
-                            }
-                            detent = .large
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                showImagePicker = true
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "camera")
-                                Text("Add photo")
-                            }
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(Color(.secondarySystemBackground))
-                            .clipShape(Capsule())
+                        detent = .large
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Add details")
+                                .font(.footnote.weight(.medium))
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
                     }
-                    .padding(.bottom, 24)
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                }
+
+                Spacer().frame(height: 16)
+            }
+
+            // ── Celebration overlay ─────────────────────────────────────────────
+            if showSuccess {
+                ZStack {
+                    Color(.systemBackground)
+                        .opacity(celebrationOpacity * 0.95)
+                        .ignoresSafeArea()
+
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 56))
+                            .foregroundStyle(Color.nommOrange)
+                            .scaleEffect(celebrationScale)
+
+                        Text("captured!")
+                            .font(.system(size: 28, weight: .black, design: .rounded))
+                            .foregroundStyle(Color.nommOrange)
+                            .opacity(celebrationOpacity)
+
+                        Text(selection.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .opacity(celebrationOpacity)
+
+                        if selectedPhoto != nil, let pin = capturedPin, pin.photoUrl == nil {
+                            Text("Photo couldn't upload — capture saved without it")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 4)
+                                .opacity(celebrationOpacity)
+                        }
+                    }
                 }
             }
         }
-        .scrollDisabled(!isExpanded)
-        .background {
-            // Emoji keyboard lives outside ScrollView so it can always become first responder
-            EmojiKeyboard(isPresented: $showEmojiKeyboard) { emoji in
-                selectedEmoji = emoji
-                nommHaptic(.light)
-                bounceEmoji(emoji)
-            }
-            .frame(width: 1, height: 1)
-            .opacity(0)
-        }
-        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDetents([.height(240), .large], selection: $detent)
         .presentationDragIndicator(.visible)
         .presentationBackground(Color(.systemBackground))
         .sheet(isPresented: $showImagePicker) {
@@ -298,8 +234,9 @@ struct CaptureDetailsSheet: View {
                 pendingPhoto = nil
             }
         }
-        .onAppear {
-            pickerEmojis = buildPickerEmojis()
+        .task {
+            guard let venueId = selection.existingVenueId else { return }
+            rateLimitMessage = await viewModel.checkRateLimit(userId: userId, venueId: venueId)
         }
     }
 
@@ -333,7 +270,7 @@ struct CaptureDetailsSheet: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "camera")
-                    Text("Add Photo")
+                    Text("Add photo")
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -345,29 +282,12 @@ struct CaptureDetailsSheet: View {
         }
     }
 
-    // MARK: - Animations
-
-    // Sequence: press-down (0.8) → overshoot (1.1) → settle (1.0)
-    private func bounceEmoji(_ emoji: String) {
-        withAnimation(.easeIn(duration: 0.06)) {
-            emojiScales[emoji] = 0.8
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.55)) {
-                emojiScales[emoji] = 1.1
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
-                emojiScales[emoji] = 1.0
-            }
-        }
-    }
-
     // MARK: - Capture
 
     private func capture() {
+        guard !viewModel.isSubmitting else { return }
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rating: String? = bitesRating > 0 ? "\(bitesRating)" : nil
         Task {
             do {
                 let pin = try await viewModel.saveCapture(
@@ -375,23 +295,88 @@ struct CaptureDetailsSheet: View {
                     userId: userId,
                     username: username,
                     avatarUrl: avatarUrl,
-                    emojiRating: selectedEmoji,
+                    emojiRating: rating,
                     note: trimmedNote.isEmpty ? nil : trimmedNote,
                     photo: selectedPhoto,
                     groupIds: groups.map { $0.id })
-                if let emoji = selectedEmoji {
-                    authViewModel.updateEmojiHistory(emoji)
-                }
-                // Success feedback
+                capturedPin = pin
                 nommHaptic(.medium)
-                try? await Task.sleep(for: .milliseconds(100))
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                onCapture(pin)
-                dismiss()
+                showCelebration()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    onCapture(pin)
+                    dismiss()
+                }
             } catch {
                 viewModel.errorMessage = error.localizedDescription
                 showError = true
             }
+        }
+    }
+
+    private func showCelebration() {
+        showSuccess = true
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.55)) {
+            celebrationScale = 1.15
+            celebrationOpacity = 1.0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                celebrationScale = 1.0
+            }
+        }
+    }
+}
+
+// MARK: - Bites rating selector (interactive)
+
+struct BitesSelector: View {
+    @Binding var rating: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(1...5, id: \.self) { i in
+                Circle()
+                    .fill(i <= rating ? Color.nommOrange : Color.nommOrange.opacity(0.15))
+                    .frame(width: 32, height: 32)
+                    .overlay {
+                        Text("🍴")
+                            .font(.system(size: 14))
+                            .opacity(i <= rating ? 1.0 : 0.3)
+                    }
+                    .onTapGesture {
+                        nommHaptic(.light)
+                        withAnimation(.spring(response: 0.2, dampingFraction: 0.6)) {
+                            rating = rating == i ? 0 : i
+                        }
+                    }
+            }
+        }
+    }
+}
+
+// MARK: - Compact bites display (for cards and feeds)
+
+struct BitesDisplay: View {
+    let rating: String?
+    var size: CGFloat = 8
+
+    private var numericRating: Int? {
+        guard let r = rating, let n = Int(r), (1...5).contains(n) else { return nil }
+        return n
+    }
+
+    var body: some View {
+        if let n = numericRating {
+            HStack(spacing: 2) {
+                ForEach(1...5, id: \.self) { i in
+                    Circle()
+                        .fill(i <= n ? Color.nommOrange : Color.nommOrange.opacity(0.2))
+                        .frame(width: size, height: size)
+                }
+            }
+        } else if let emoji = rating {
+            Text(emoji)
         }
     }
 }

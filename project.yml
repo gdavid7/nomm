@@ -39,8 +39,21 @@ targets:
         CFBundleDisplayName: Nomm
         SUPABASE_HOST: $(SUPABASE_HOST)
         SUPABASE_ANON_KEY: $(SUPABASE_ANON_KEY)
-        GOOGLE_PLACES_API_KEY: $(GOOGLE_PLACES_API_KEY)
         NSLocationWhenInUseUsageDescription: "Nomm needs your location to show restaurants near you."
         NSPhotoLibraryUsageDescription: "Nomm uses your photos to capture restaurant moments and set your profile picture."
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+
+  NommTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - NommTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidgershony.nomm.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Nomm

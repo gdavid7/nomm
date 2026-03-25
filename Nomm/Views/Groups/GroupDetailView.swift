@@ -13,10 +13,16 @@ struct GroupDetailView: View {
     @State private var showLeaveAlert = false
     @State private var codeCopied = false
     @State private var activeTab = 0  // 0 = Members, 1 = Activity
+    @State private var showEditSheet = false
+    @State private var memberToRemove: MemberDetailDTO? = nil
+
+    private var isAdmin: Bool {
+        viewModel.members.contains { $0.user.id == currentUserId && $0.role == "admin" }
+    }
 
     private var inviteURL: URL {
         let encoded = group.inviteCode.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? group.inviteCode
-        return URL(string: "nomm://join/\(encoded)") ?? URL(string: "nomm://join")!
+        return URL(string: "nomm://join/\(encoded)") ?? URL(string: "nomm://join/")!
     }
 
     var body: some View {
@@ -127,6 +133,15 @@ struct GroupDetailView: View {
                                                 .background(Color.nommOrange.opacity(0.15), in: Capsule())
                                         }
                                     }
+                                    .contextMenu {
+                                        if isAdmin && member.user.id != currentUserId {
+                                            Button(role: .destructive) {
+                                                memberToRemove = member
+                                            } label: {
+                                                Label("Remove from group", systemImage: "person.badge.minus")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             .padding(.horizontal, 20)
@@ -188,10 +203,39 @@ struct GroupDetailView: View {
         .navigationTitle(group.name)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Circle()
-                    .fill(Color(hex: group.colorHex))
-                    .frame(width: 20, height: 20)
+            if isAdmin {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        nommHaptic(.light)
+                        showEditSheet = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showEditSheet) {
+            EditGroupSheet(group: group) { name, color in
+                try await viewModel.updateGroup(groupId: group.id, name: name, colorHex: color)
+                await onLeave() // refreshes group list in parent
+            }
+        }
+        .alert("Remove member?", isPresented: Binding(
+            get: { memberToRemove != nil },
+            set: { if !$0 { memberToRemove = nil } }
+        )) {
+            Button("Remove", role: .destructive) {
+                guard let member = memberToRemove else { return }
+                Task {
+                    try? await viewModel.removeMember(groupId: group.id, userId: member.user.id)
+                    memberToRemove = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { memberToRemove = nil }
+        } message: {
+            if let member = memberToRemove {
+                Text("Remove \(member.user.username) from \(group.name)?")
             }
         }
         .alert("Leave \"\(group.name)\"?", isPresented: $showLeaveAlert) {
@@ -291,10 +335,9 @@ private struct TopSpotRow: View {
 
             Spacer(minLength: 8)
 
-            // Most recent emoji
-            if let emoji = spot.latestEmoji {
-                Text(emoji)
-                    .font(.body)
+            // Most recent rating
+            if let rating = spot.latestEmoji {
+                BitesDisplay(rating: rating, size: 8)
             }
 
             // Visit count pill
@@ -332,8 +375,8 @@ private struct FeedRow: View {
                     Text(nommRelativeTimestamp(item.visitedAt))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
-                    if let emoji = item.emojiRating {
-                        Text(emoji).font(.caption)
+                    if let rating = item.emojiRating {
+                        BitesDisplay(rating: rating, size: 6)
                     }
                 }
             }
@@ -344,4 +387,100 @@ private struct FeedRow: View {
         .padding(.vertical, 14)
     }
 
+}
+
+// MARK: - Edit Group Sheet
+
+private let editColorPalette = [
+    "FF6B35", "E53935", "D81B60", "8E24AA",
+    "1E88E5", "00897B", "43A047", "F4C430",
+    "546E7A", "1A1A1A",
+]
+
+private struct EditGroupSheet: View {
+    let group: GroupDTO
+    let onSave: (String?, String?) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var selectedHex: String
+    @State private var isSaving = false
+
+    init(group: GroupDTO, onSave: @escaping (String?, String?) async throws -> Void) {
+        self.group = group
+        self.onSave = onSave
+        _name = State(initialValue: group.name)
+        _selectedHex = State(initialValue: group.colorHex)
+    }
+
+    private var hasChanges: Bool {
+        name.trimmingCharacters(in: .whitespaces) != group.name || selectedHex != group.colorHex
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 24) {
+                    // Preview
+                    ZStack {
+                        Circle()
+                            .fill(Color(hex: selectedHex))
+                            .frame(width: 72, height: 72)
+                        Text(String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
+                            .font(.system(size: 28, weight: .black, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+
+                    // Name
+                    TextField("Group name", text: $name)
+                        .font(.body.weight(.semibold))
+                        .padding()
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    // Color picker
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
+                        ForEach(editColorPalette, id: \.self) { hex in
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: 44, height: 44)
+                                .overlay {
+                                    if hex == selectedHex {
+                                        Circle().strokeBorder(.white, lineWidth: 3)
+                                    }
+                                }
+                                .onTapGesture {
+                                    nommHaptic(.light)
+                                    selectedHex = hex
+                                }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle("Edit Group")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        isSaving = true
+                        Task {
+                            let newName = name.trimmingCharacters(in: .whitespaces) != group.name
+                                ? name.trimmingCharacters(in: .whitespaces) : nil
+                            let newColor = selectedHex != group.colorHex ? selectedHex : nil
+                            try? await onSave(newName, newColor)
+                            isSaving = false
+                            dismiss()
+                        }
+                    }
+                    .disabled(!hasChanges || name.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
+                    .fontWeight(.bold)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
 }

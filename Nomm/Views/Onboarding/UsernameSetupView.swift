@@ -7,15 +7,7 @@ struct UsernameSetupView: View {
     @State private var username = ""
 
     private var validationError: String? {
-        let t = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return nil }
-        if t.count < 3 { return "Must be at least 3 characters" }
-        if t.count > 20 { return "Must be 20 characters or fewer" }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
-        if t.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            return "Letters, numbers, and underscores only"
-        }
-        return nil
+        UsernameValidator.validate(username)
     }
 
     private var canSubmit: Bool {
@@ -53,7 +45,7 @@ struct UsernameSetupView: View {
                             )
                     )
                     .onChange(of: username) { _, new in
-                        if new.count > 20 { username = String(new.prefix(20)) }
+                        username = UsernameValidator.clamp(new)
                     }
 
                 if let error = validationError ?? authViewModel.errorMessage {

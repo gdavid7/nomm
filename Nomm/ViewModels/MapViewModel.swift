@@ -3,105 +3,31 @@ import SwiftUI
 import MapKit
 import Combine
 
+// MARK: - Discovery pin (anonymized popular venue from all Nomm users)
+
+struct DiscoveryPin: Identifiable {
+    let venueId: UUID
+    let venueName: String
+    let coordinate: CLLocationCoordinate2D
+    let captureCount: Int
+    var id: UUID { venueId }
+}
+
 @MainActor
 final class MapViewModel: ObservableObject {
-    @Published var pins: [CapturePin] = []
-    @Published var groups: [GroupDTO] = []
-    @Published var venueSpots: [GoogleVenueSpot] = []
-    @Published var selectedGroupId: UUID? = nil
     @Published var cameraPosition: MapCameraPosition = .automatic
-    @Published var isLoading = false
-    @Published var fetchFailed = false
+    @Published var selectedGroupId: UUID? = nil
+    @Published var discoveryPins: [DiscoveryPin] = []
+    @Published var newCityMessage: String? = nil
 
-    private var venueSearchTask: Task<Void, Never>?
-    private var backgroundRefreshTask: Task<Void, Never>?
-    private var currentUserId: UUID?
-    private var lastSearchCenter: CLLocationCoordinate2D?
-    private static let minimumSearchDistance: CLLocationDistance = 200
-
-    // Diagnostic counters — watch these in console to verify caching
-    private var googleCallCount = 0
-    private var cacheHitCount = 0
-    private var skipCount = 0
-
-    // MARK: - Cell-key grid system (searched_zones)
-
-    private static let gridSize: Double = 0.005  // ~500m per cell
-
-    // MARK: - Computed: filtered pins (group filter applied)
-
-    var filteredPins: [CapturePin] {
-        let userGroupIds = Set(groups.map { $0.id })
-        let visible = pins.filter { pin in
-            pin.groupIds.isEmpty || pin.groupIds.contains(where: { userGroupIds.contains($0) })
-        }
-        guard let gid = selectedGroupId else { return visible }
-        return visible.filter { $0.groupIds.contains(gid) }
-    }
-
-    // MARK: - Computed: unified annotation array
-
-    private static let maxUncapturedPins = 25
-
-    var allAnnotatedPins: [AnnotatedVenuePin] {
-        var captured: [AnnotatedVenuePin] = []
-        var uncaptured: [AnnotatedVenuePin] = []
-        var coveredVenueIds = Set<UUID>()
-
-        // Google-sourced venue spots
-        for spot in venueSpots {
-            let nearby = filteredPins
-                .filter { $0.coordinate.distance(to: spot.coordinate) < 40 }
-                .sorted { $0.visitedAt > $1.visitedAt }
-            nearby.forEach { coveredVenueIds.insert($0.venueId) }
-
-            let pin = AnnotatedVenuePin(
-                id: "g_\(spot.id)",
-                coordinate: spot.coordinate,
-                venueName: spot.name,
-                venueAddress: spot.address,
-                googlePlaceId: spot.id,
-                pins: nearby,
-                photoUrl: spot.photoUrl ?? nearby.first?.venuePhotoUrl,
-                rating: spot.rating,
-                priceLevel: spot.priceLevel
-            )
-            if pin.isCaptured { captured.append(pin) } else { uncaptured.append(pin) }
-        }
-
-        // Orphaned captures (venue not in current venueSpots)
-        let grouped = Dictionary(grouping: filteredPins, by: { $0.venueId })
-        for (venueId, group) in grouped {
-            guard !coveredVenueIds.contains(venueId), let first = group.first else { continue }
-            let sorted = group.sorted { $0.visitedAt > $1.visitedAt }
-            captured.append(AnnotatedVenuePin(
-                id: "p_\(venueId.uuidString)",
-                coordinate: first.coordinate,
-                venueName: first.venueName,
-                venueAddress: first.venueAddress,
-                googlePlaceId: nil,
-                pins: sorted,
-                photoUrl: first.venuePhotoUrl,
-                rating: nil,
-                priceLevel: nil
-            ))
-        }
-
-        // All captured venues always show; uncaptured capped to nearest to center
-        if uncaptured.count > Self.maxUncapturedPins, let center = lastSearchCenter {
-            uncaptured.sort { $0.coordinate.distance(to: center) < $1.coordinate.distance(to: center) }
-            uncaptured = Array(uncaptured.prefix(Self.maxUncapturedPins))
-        }
-
-        return captured + uncaptured
-    }
-
-    // MARK: - Services
-
+    var lastSearchCenter: CLLocationCoordinate2D?
+    private var homeCoordinate: CLLocationCoordinate2D?
+    private var lastCityCheckCenter: CLLocationCoordinate2D?
+    private static let newCityThreshold: CLLocationDistance = 80_000 // 50 miles ≈ 80km
     let locationService = LocationService()
-
-    private let client = SupabaseService.shared.client
     private var cancellables = Set<AnyCancellable>()
+    private let client = SupabaseService.shared.client
+    private var hasFetchedDiscovery = false
 
     init() {
         locationService.$coordinate
@@ -110,352 +36,227 @@ final class MapViewModel: ObservableObject {
             .sink { [weak self] coord in
                 self?.cameraPosition = .region(MKCoordinateRegion(
                     center: coord,
-                    span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+                    span: MKCoordinateSpan(latitudeDelta: 0.025, longitudeDelta: 0.025)
                 ))
+                self?.homeCoordinate = coord
             }
             .store(in: &cancellables)
     }
 
-    func onAppear(userId: UUID) async {
-        currentUserId = userId
-        print("[Map] onAppear — userId: \(userId)")
+    func onAppear(userId: UUID) {
         locationService.requestWhenInUse()
-        async let capturesTask: () = fetchCaptures()
-        async let groupsTask: ()   = fetchGroups(userId: userId)
-        await (capturesTask, groupsTask)
-        print("[Map] onAppear complete — \(pins.count) pins, \(groups.count) groups")
-        startBackgroundRefresh()
+        // Fetch all discovery pins globally (once per app session)
+        guard !hasFetchedDiscovery else { return }
+        hasFetchedDiscovery = true
+        Task { await fetchAllDiscoveryPins() }
     }
 
-    private func startBackgroundRefresh() {
-        backgroundRefreshTask?.cancel()
-        backgroundRefreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))  // 5 minutes
-                guard !Task.isCancelled, let self else { break }
-                print("[Map] Background refresh firing")
-                await self.fetchCaptures()
+    // MARK: - Social pins from AppDataStore
+
+    func socialAnnotations(
+        captures: [LocalCapture],
+        userLocation: CLLocationCoordinate2D?
+    ) -> [AnnotatedVenuePin] {
+        let filtered = selectedGroupId.map { gid in
+            captures.filter { $0.groupIds.contains(gid) }
+        } ?? captures
+
+        let grouped = Dictionary(grouping: filtered, by: { $0.venueId })
+
+        var annotations: [AnnotatedVenuePin] = grouped.compactMap { venueId, group in
+            guard let first = group.first else { return nil }
+            let sorted = group.sorted { $0.visitedAt > $1.visitedAt }
+            let pins = sorted.map { lc in
+                CapturePin(
+                    id: lc.id, userId: lc.userId, venueId: lc.venueId,
+                    coordinate: CLLocationCoordinate2D(latitude: lc.latitude, longitude: lc.longitude),
+                    username: lc.username, avatarUrl: lc.avatarUrl,
+                    venueName: lc.venueName, venuePhotoUrl: nil,
+                    emojiRating: lc.emojiRating, visitedAt: lc.visitedAt,
+                    groupIds: lc.groupIds, venueAddress: nil,
+                    note: lc.note, photoUrl: lc.photoUrl
+                )
             }
+            return AnnotatedVenuePin(
+                id: "s_\(venueId.uuidString)",
+                coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude),
+                venueName: first.venueName,
+                venueAddress: nil,
+                pins: pins,
+                photoUrl: sorted.first(where: { $0.photoUrl != nil })?.photoUrl
+            )
+        }
+
+        if annotations.count > 150, let loc = userLocation {
+            annotations.sort { $0.coordinate.distance(to: loc) < $1.coordinate.distance(to: loc) }
+            annotations = Array(annotations.prefix(150))
+        }
+
+        return annotations
+    }
+
+    // MARK: - Build annotation from a tapped Apple Maps POI
+
+    func annotationForPOI(
+        coord: CLLocationCoordinate2D,
+        name: String,
+        allCaptures: [LocalCapture]
+    ) -> AnnotatedVenuePin {
+        let nearby = allCaptures.filter { lc in
+            CLLocationCoordinate2D(latitude: lc.latitude, longitude: lc.longitude)
+                .distance(to: coord) < 150
+                && lc.venueName.lowercased() == name.lowercased()
+        }
+        let sorted = nearby.sorted { $0.visitedAt > $1.visitedAt }
+        let pins = sorted.map { lc in
+            CapturePin(
+                id: lc.id, userId: lc.userId, venueId: lc.venueId,
+                coordinate: CLLocationCoordinate2D(latitude: lc.latitude, longitude: lc.longitude),
+                username: lc.username, avatarUrl: lc.avatarUrl,
+                venueName: lc.venueName, venuePhotoUrl: nil,
+                emojiRating: lc.emojiRating, visitedAt: lc.visitedAt,
+                groupIds: lc.groupIds, venueAddress: nil,
+                note: lc.note, photoUrl: lc.photoUrl
+            )
+        }
+        return AnnotatedVenuePin(
+            id: "poi_\(String(format: "%.5f", coord.latitude))_\(String(format: "%.5f", coord.longitude))",
+            coordinate: coord,
+            venueName: name,
+            venueAddress: nil,
+            pins: pins,
+            photoUrl: sorted.first(where: { $0.photoUrl != nil })?.photoUrl
+        )
+    }
+
+    func onCameraChange(region: MKCoordinateRegion) {
+        lastSearchCenter = region.center
+    }
+
+    /// Verify a tapped map feature is a food-related POI.
+    /// Returns the matched MKMapItem (for category extraction) or nil if not food.
+    func verifyFoodVenue(name: String, coordinate: CLLocationCoordinate2D) async -> MKMapItem? {
+        guard !name.isEmpty else { return nil }
+
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = name
+        request.region = MKCoordinateRegion(
+            center: coordinate,
+            latitudinalMeters: 200,
+            longitudinalMeters: 200
+        )
+        request.resultTypes = .pointOfInterest
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: [
+            .restaurant, .cafe, .bakery, .brewery, .foodMarket, .nightlife
+        ])
+
+        guard let response = try? await MKLocalSearch(request: request).start() else { return nil }
+
+        return response.mapItems.first { item in
+            item.placemark.coordinate.distance(to: coordinate) < 100
         }
     }
 
-    func fetchGroups(userId: UUID) async {
-        do {
-            struct Row: Decodable {
-                let group: GroupDTO
-                enum CodingKeys: String, CodingKey { case group }
+    /// Check if the camera has moved to a new city (50+ miles from home).
+    /// Call this with captures to compute friend activity in the area.
+    func checkNewCity(center: CLLocationCoordinate2D, captures: [LocalCapture]) {
+        guard let home = homeCoordinate else { return }
+
+        // Debounce: don't re-check if we haven't moved much since last check
+        if let lastCheck = lastCityCheckCenter,
+           center.distance(to: lastCheck) < 10_000 { return }
+        lastCityCheckCenter = center
+
+        let distFromHome = center.distance(to: home)
+
+        if distFromHome > Self.newCityThreshold {
+            // Count friend captures near the camera center
+            let nearbyCaptures = captures.filter { cap in
+                let capCoord = CLLocationCoordinate2D(latitude: cap.latitude, longitude: cap.longitude)
+                return capCoord.distance(to: center) < 20_000 // 20km radius
             }
-            let rows: [Row] = try await client
-                .from("group_members")
-                .select("group:group_id(id, name, color_hex, invite_code, created_by)")
-                .eq("user_id", value: userId)
-                .execute()
-                .value
-            groups = rows.map { $0.group }
-        } catch {
-            print("[Map] Groups fetch error: \(error)")
+            let uniqueFriends = Set(nearbyCaptures.map { $0.username })
+            let venueCount = Set(nearbyCaptures.map { $0.venueId }).count
+
+            if let firstFriend = uniqueFriends.first {
+                let friendText = uniqueFriends.count == 1
+                    ? firstFriend
+                    : "\(uniqueFriends.count) friends"
+                newCityMessage = "\(friendText) captured \(venueCount) \(venueCount == 1 ? "spot" : "spots") nearby"
+            } else {
+                newCityMessage = nil
+            }
+        } else {
+            newCityMessage = nil
         }
     }
 
-    // MARK: - Cell key helpers
+    // MARK: - Discovery layer (popular venues from all Nomm users)
 
-    /// Snaps a coordinate to the nearest grid point (~500m cells).
-    /// All locations within the same cell produce the identical key.
-    private static func cellKey(for coordinate: CLLocationCoordinate2D) -> String {
-        let snappedLat = (coordinate.latitude / gridSize).rounded() * gridSize
-        let snappedLng = (coordinate.longitude / gridSize).rounded() * gridSize
-        return String(format: "%.3f_%.3f", snappedLat, snappedLng)
-    }
-
-    /// Generate 5 cell keys for the 4 corners + center of the viewport.
-    /// Handles edge case where viewport overlaps multiple grid cells.
-    private static func viewportCellKeys(for region: MKCoordinateRegion) -> [String] {
-        let c = region.center
-        let dLat = region.span.latitudeDelta / 2
-        let dLng = region.span.longitudeDelta / 2
-
-        let points = [
-            c,                                                                          // center
-            CLLocationCoordinate2D(latitude: c.latitude + dLat, longitude: c.longitude - dLng), // top-left
-            CLLocationCoordinate2D(latitude: c.latitude + dLat, longitude: c.longitude + dLng), // top-right
-            CLLocationCoordinate2D(latitude: c.latitude - dLat, longitude: c.longitude - dLng), // bottom-left
-            CLLocationCoordinate2D(latitude: c.latitude - dLat, longitude: c.longitude + dLng), // bottom-right
-        ]
-
-        // Deduplicate — corners in the same cell produce the same key
-        var seen = Set<String>()
-        var keys: [String] = []
-        for pt in points {
-            let key = cellKey(for: pt)
-            if seen.insert(key).inserted { keys.append(key) }
-        }
-        return keys
-    }
-
-    // MARK: - Searched zones: check freshness
-
-    /// Returns the set of cell keys that are fresh (searched within 72h OR permanently seeded).
-    private func freshCellKeys(_ keys: [String]) async -> Set<String> {
-        let cutoff = ISO8601DateFormatter().string(from: Date(timeIntervalSinceNow: -72 * 3600))
-        struct Row: Decodable {
-            let cellKey: String
-            enum CodingKeys: String, CodingKey { case cellKey = "cell_key" }
-        }
-        do {
-            // is_seeded=true zones are permanently fresh and never trigger a Google API call
-            let rows: [Row] = try await client
-                .from("searched_zones")
-                .select("cell_key")
-                .in("cell_key", values: keys)
-                .or("is_seeded.eq.true,last_searched_at.gte.\(cutoff)")
-                .execute()
-                .value
-            print("[Map] freshCellKeys: \(rows.count)/\(keys.count) fresh")
-            return Set(rows.map { $0.cellKey })
-        } catch {
-            print("[Map] freshCellKeys ERROR: \(error)")
-            return []
-        }
-    }
-
-    /// Upserts all cell keys with the current timestamp after a successful Google search.
-    private func markCellsSearched(_ keys: [String], userId: UUID) async {
-        struct Row: Encodable {
-            let cellKey: String
-            let lastSearchedAt: String
-            let searchedBy: UUID
+    /// Fetch all venues globally that have at least one capture.
+    /// Called once on map appear; refreshed on force-sync.
+    func fetchAllDiscoveryPins() async {
+        struct CaptureRow: Decodable {
+            let venueId: UUID
+            let venue: VenueEmbed
             enum CodingKeys: String, CodingKey {
-                case cellKey = "cell_key"
-                case lastSearchedAt = "last_searched_at"
-                case searchedBy = "searched_by"
+                case venueId = "venue_id"
+                case venue
             }
         }
-        let now = ISO8601DateFormatter().string(from: Date())
-        let rows = keys.map { Row(cellKey: $0, lastSearchedAt: now, searchedBy: userId) }
-        do {
-            try await client
-                .from("searched_zones")
-                .upsert(rows, onConflict: "cell_key")
-                .execute()
-            print("[Map] Marked \(keys.count) cells as searched")
-        } catch {
-            print("[Map] markCellsSearched ERROR: \(error)")
-        }
-    }
 
-    // MARK: - Venue search (full caching pipeline)
+        // Single query: all non-deleted captures with their venue, up to 1000
+        let rows: [CaptureRow]? = try? await client
+            .from("captures")
+            .select("venue_id, venue:venue_id(id, name, latitude, longitude)")
+            .is("deleted_at", value: nil as Bool?)
+            .limit(1000)
+            .execute()
+            .value
 
-    func scheduleVenueSearch(for region: MKCoordinateRegion) {
-        // Step 1: 200m movement threshold — skip if barely moved
-        if let last = lastSearchCenter,
-           last.distance(to: region.center) < Self.minimumSearchDistance {
-            skipCount += 1
-            print("[Map] SKIP — moved <200m (skip #\(skipCount))")
+        guard let rows, !rows.isEmpty else {
+            discoveryPins = []
             return
         }
 
-        // Step 2: 500ms debounce — only run after map settles
-        venueSearchTask?.cancel()
-        venueSearchTask = Task {
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-
-            lastSearchCenter = region.center
-            let center = region.center
-            let latM = region.span.latitudeDelta * 111_000
-            let lonM = region.span.longitudeDelta * 111_000 * cos(center.latitude * .pi / 180)
-            let radius = min(sqrt(latM * latM + lonM * lonM) / 2, 1500)
-
-            // Step 3: Generate 5 cell keys (4 corners + center)
-            let cellKeys = Self.viewportCellKeys(for: region)
-            print("[Map] Venue search — \(cellKeys.count) cells: \(cellKeys.joined(separator: ", "))")
-
-            // Step 4: Query searched_zones for all keys in one call
-            let fresh = await freshCellKeys(cellKeys)
-            let staleKeys = cellKeys.filter { !fresh.contains($0) }
-
-            var spots: [GoogleVenueSpot]
-
-            if staleKeys.isEmpty {
-                // Step 5: ALL cells fresh → load from Supabase only, skip Google entirely
-                cacheHitCount += 1
-                print("[Map] ✅ CACHE HIT #\(cacheHitCount) — all \(cellKeys.count) cells fresh, loading from Supabase")
-                spots = await GooglePlacesService.shared.loadVenuesFromDB(
-                    center: center, radiusMeters: radius)
-                print("[Map] Supabase returned \(spots.count) cached venues")
-                print("[Map] SESSION STATS — Google calls: \(googleCallCount), Cache hits: \(cacheHitCount), Skips: \(skipCount)")
-            } else {
-                // Step 6: Some cells stale → fire Google Nearby Search
-                googleCallCount += 1
-                print("[Map] ❌ CACHE MISS #\(googleCallCount) — \(staleKeys.count)/\(cellKeys.count) cells stale, calling Google")
-                spots = await GooglePlacesService.shared.nearbySearch(
-                    center: center, radiusMeters: radius)
-                print("[Map] Google API returned \(spots.count) venues")
-                print("[Map] SESSION STATS — Google calls: \(googleCallCount), Cache hits: \(cacheHitCount), Skips: \(skipCount)")
-
-                // Fire-and-forget: DB insert + zone marking + photo enrichment + photo caching
-                if let userId = currentUserId {
-                    let keysToMark = cellKeys
-                    let spotsToProcess = spots
-                    Task {
-                        await GooglePlacesService.shared.cacheVenuesToDB(spotsToProcess, createdBy: userId)
-                        await markCellsSearched(keysToMark, userId: userId)
-
-                        // Step A: immediately populate photo URLs from DB for already-cached venues
-                        let placeIds = spotsToProcess.map { $0.id }
-                        let existingPhotos = await GooglePlacesService.shared.fetchExistingPhotoUrls(for: placeIds)
-                        if !existingPhotos.isEmpty {
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                withAnimation(.easeInOut(duration: 0.3)) {
-                                    for (placeId, photoUrl) in existingPhotos {
-                                        if let i = self.venueSpots.firstIndex(where: { $0.id == placeId }),
-                                           self.venueSpots[i].photoUrl == nil {
-                                            self.venueSpots[i].photoUrl = photoUrl
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Step B: mark already-known photos so cachePhotos skips them
-                        var enrichedSpots = spotsToProcess
-                        for (placeId, photoUrl) in existingPhotos {
-                            if let i = enrichedSpots.firstIndex(where: { $0.id == placeId }) {
-                                enrichedSpots[i].photoUrl = photoUrl
-                            }
-                        }
-
-                        // Step C: cache photos for venues that genuinely don't have one yet
-                        await GooglePlacesService.shared.cachePhotos(spots: enrichedSpots) { @Sendable [weak self] placeId, photoUrl in
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                withAnimation(.easeInOut(duration: 0.3)) {
-                                    if let i = self.venueSpots.firstIndex(where: { $0.id == placeId }) {
-                                        self.venueSpots[i].photoUrl = photoUrl
-                                    }
-                                }
-                                print("[Map] Photo ready for \(placeId)")
-                            }
-                        }
-                    }
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            // Merge new spots into existing, preserving cached photo URLs
-            var spotsById = Dictionary(uniqueKeysWithValues: venueSpots.map { ($0.id, $0) })
-            let existingIds = Set(spotsById.keys)
-            for spot in spots {
-                if let existing = spotsById[spot.id], existing.photoUrl != nil, spot.photoUrl == nil {
-                    var merged = spot
-                    merged.photoUrl = existing.photoUrl
-                    spotsById[spot.id] = merged
-                } else {
-                    spotsById[spot.id] = spot
-                }
-            }
-
-            // Trim spots >3km from current center to prevent unbounded growth
-            let trimmedById = spotsById.filter { $0.value.coordinate.distance(to: center) <= 3000 }
-            let trimmedIds = Set(trimmedById.keys)
-
-            // Update existing spots in-place (photo updates, out-of-range removal) — no animation
-            venueSpots = venueSpots.compactMap { trimmedById[$0.id] }
-
-            // Batch-add genuinely new spots so MapKit isn't overwhelmed all at once
-            let newSpots = trimmedById.values.filter { !existingIds.contains($0.id) }
-            let sorted = newSpots.sorted { $0.coordinate.distance(to: center) < $1.coordinate.distance(to: center) }
-            let batchSize = 5
-            for batchStart in stride(from: 0, to: sorted.count, by: batchSize) {
-                let end = min(batchStart + batchSize, sorted.count)
-                let batch = Array(sorted[batchStart..<end])
-                withAnimation(.easeIn(duration: 0.2)) {
-                    venueSpots.append(contentsOf: batch)
-                }
-                if end < sorted.count {
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled else { return }
-                }
-            }
-
-            // Also add any trimmed spots that were already existing but got removed above (edge case)
-            let coveredIds = Set(venueSpots.map { $0.id })
-            let missed = trimmedById.values.filter { !coveredIds.contains($0.id) }
-            if !missed.isEmpty { venueSpots.append(contentsOf: missed) }
-
-            print("[Map] venueSpots now \(venueSpots.count) (\(newSpots.count) new added in batches, trimmed to 3km, total in 3km: \(trimmedIds.count))")
+        // Count captures per venue
+        var countsByVenue: [UUID: Int] = [:]
+        var venueInfo: [UUID: VenueEmbed] = [:]
+        for row in rows {
+            countsByVenue[row.venueId, default: 0] += 1
+            if venueInfo[row.venueId] == nil { venueInfo[row.venueId] = row.venue }
         }
-    }
 
-    func addPin(_ pin: CapturePin) {
-        pins.insert(pin, at: 0)
-    }
-
-    func deleteCapture(captureId: UUID) async throws {
-        // Grab photo_url before deleting so we can clean up storage
-        struct PhotoRow: Decodable { let photoUrl: String?; enum CodingKeys: String, CodingKey { case photoUrl = "photo_url" } }
-        let photoRows: [PhotoRow]? = try? await client
-            .from("captures").select("photo_url")
-            .eq("id", value: captureId).limit(1).execute().value
-        let photoUrl = photoRows?.first?.photoUrl
-
-        try await client
-            .from("captures")
-            .delete()
-            .eq("id", value: captureId)
-            .execute()
-        pins.removeAll { $0.id == captureId }
-
-        // Best-effort storage cleanup
-        if let photoUrl, let path = photoUrl.split(separator: "/object/public/").last.map(String.init) {
-            // path is like "capture-photos/userId/captureId/filename"
-            let bucket = path.split(separator: "/").first.map(String.init) ?? ""
-            let filePath = path.split(separator: "/").dropFirst().joined(separator: "/")
-            if !bucket.isEmpty, !filePath.isEmpty {
-                try? await client.storage.from(bucket).remove(paths: [filePath])
-            }
+        discoveryPins = venueInfo.compactMap { venueId, venue in
+            let count = countsByVenue[venueId] ?? 0
+            guard count >= 1 else { return nil }
+            return DiscoveryPin(
+                venueId: venueId,
+                venueName: venue.name,
+                coordinate: CLLocationCoordinate2D(latitude: venue.latitude, longitude: venue.longitude),
+                captureCount: count
+            )
         }
+        .sorted { $0.captureCount > $1.captureCount }
     }
 
-    func fetchCaptures() async {
-        isLoading = true
-        fetchFailed = false
-        defer { isLoading = false }
+    /// Refresh discovery pins (called from force-sync / pull-to-refresh).
+    func refreshDiscoveryPins() {
+        Task { await fetchAllDiscoveryPins() }
+    }
 
-        for attempt in 1...3 {
-            do {
-                let dtos: [CaptureDTO] = try await client
-                    .from("captures")
-                    .select("id, user_id, venue_id, emoji_rating, note, photo_url, visited_at, venue:venue_id(id, name, latitude, longitude, address, photo_url), user:user_id(id, username, avatar_url), capture_groups(group_id)")
-                    .order("visited_at", ascending: false)
-                    .limit(500)
-                    .execute()
-                    .value
-                let newPins = dtos.map { CapturePin($0) }
-                print("[Map] Fetched \(newPins.count) captures")
-                pins.removeAll()
-                let batchSize = 10
-                for batchStart in stride(from: 0, to: newPins.count, by: batchSize) {
-                    let end = min(batchStart + batchSize, newPins.count)
-                    withAnimation(.easeIn(duration: 0.2)) {
-                        pins.append(contentsOf: Array(newPins[batchStart..<end]))
-                    }
-                    if end < newPins.count {
-                        try? await Task.sleep(for: .milliseconds(50))
-                    }
-                }
-                fetchFailed = false
-                return
-            } catch {
-                print("[Map] Captures fetch error (attempt \(attempt)/3): \(error)")
-                if attempt < 3 {
-                    try? await Task.sleep(for: .milliseconds(500 * UInt64(attempt)))
-                } else {
-                    fetchFailed = true
-                }
-            }
+    /// Filter discovery pins to only show where there are no friend pins nearby.
+    func filteredDiscoveryPins(socialPins: [AnnotatedVenuePin]) -> [DiscoveryPin] {
+        // Don't show discovery pins when a group filter is active
+        guard selectedGroupId == nil else { return [] }
+
+        let socialCoords = Set(socialPins.map { "\(String(format: "%.4f", $0.coordinate.latitude)),\(String(format: "%.4f", $0.coordinate.longitude))" })
+
+        return discoveryPins.filter { pin in
+            // Don't show discovery pin if there's already a social pin within 100m
+            let key = "\(String(format: "%.4f", pin.coordinate.latitude)),\(String(format: "%.4f", pin.coordinate.longitude))"
+            if socialCoords.contains(key) { return false }
+            return !socialPins.contains { $0.coordinate.distance(to: pin.coordinate) < 100 }
         }
     }
 }

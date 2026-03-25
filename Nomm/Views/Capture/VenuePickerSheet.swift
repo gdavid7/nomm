@@ -9,19 +9,19 @@ struct VenuePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
 
-    /// All venues merged and sorted by distance — Google Places + Supabase custom.
+    /// All venues merged and sorted by distance — Apple Maps + Supabase custom.
     private var allVenues: [MergedVenue] {
         var result: [MergedVenue] = []
-        for spot in viewModel.googleResults {
+        for item in viewModel.searchResults {
             result.append(MergedVenue(
-                id: "g_\(spot.id)",
-                name: spot.name,
-                distance: userLocation.map { spot.coordinate.distance(to: $0) },
+                id: "a_\(item.id)",
+                name: item.name,
+                distance: userLocation.map { item.coordinate.distance(to: $0) },
                 selection: VenueSelection(
-                    name: spot.name,
-                    coordinate: spot.coordinate,
-                    googlePlaceId: spot.id,
-                    address: spot.address,
+                    name: item.name,
+                    coordinate: item.coordinate,
+                    applePlaceId: item.applePlaceId,
+                    address: item.address,
                     existingVenueId: nil
                 )
             ))
@@ -34,7 +34,7 @@ struct VenuePickerSheet: View {
                 selection: VenueSelection(
                     name: venue.name,
                     coordinate: venue.coordinate,
-                    googlePlaceId: venue.googlePlaceId,
+                    applePlaceId: venue.applePlaceId,
                     address: venue.address,
                     existingVenueId: venue.id
                 )
@@ -45,56 +45,98 @@ struct VenuePickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(allVenues) { item in
+        VStack(spacing: 0) {
+            // Header
+            HStack {
+                Text("Where'd you eat?")
+                    .font(.system(size: 18, weight: .black, design: .rounded))
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+
+            // Search field
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search restaurants...", text: $searchText)
+                    .textFieldStyle(.plain)
+                if !searchText.isEmpty {
                     Button {
-                        nommHaptic(.light)
-                        onSelect(item.selection)
-                        dismiss()
+                        searchText = ""
                     } label: {
-                        HStack(spacing: 12) {
-                            Text("🍽")
-                                .font(.title3)
-                                .frame(width: 36, height: 36)
-                                .background(Color(.tertiarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            Text(item.name)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            if let dist = item.distanceText {
-                                Text(dist)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .listStyle(.plain)
-            .overlay {
+            .padding(12)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
+
+            // Results
+            ZStack {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(allVenues) { item in
+                            Button {
+                                nommHaptic(.light)
+                                onSelect(item.selection)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text("\u{1F37D}")
+                                        .font(.title3)
+                                        .frame(width: 36, height: 36)
+                                        .background(Color(.tertiarySystemBackground))
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    Text(item.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if let dist = item.distanceText {
+                                        Text(dist)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+
                 if viewModel.isSearching {
                     ProgressView()
                         .tint(Color.nommOrange)
                 } else if allVenues.isEmpty {
                     VStack(spacing: 12) {
                         if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Text("🍽️").font(.system(size: 44))
+                            Text("\u{1F37D}\u{FE0F}").font(.system(size: 44))
                             Text("No restaurants nearby")
                                 .font(.system(size: 18, weight: .bold, design: .rounded))
                             Text("Try searching by name")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("🔍").font(.system(size: 44))
+                            Text("\u{1F50D}").font(.system(size: 44))
                             Text("No results")
                                 .font(.system(size: 18, weight: .bold, design: .rounded))
                             Text("Try a different name or\nadd it manually below")
@@ -105,23 +147,14 @@ struct VenuePickerSheet: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) { manualAddFooter }
-            .searchable(text: $searchText,
-                        placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search restaurants…")
-            .onChange(of: searchText) { _, query in
-                viewModel.scheduleSearch(query: query, near: userLocation)
-            }
-            .navigationTitle("Where'd you eat?")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
+
+            manualAddFooter
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .onChange(of: searchText) { _, query in
+            viewModel.scheduleSearch(query: query, near: userLocation)
+        }
         .task {
             await viewModel.search(query: "", near: userLocation)
         }
@@ -139,7 +172,7 @@ struct VenuePickerSheet: View {
                 onSelect(VenueSelection(
                     name: trimmed,
                     coordinate: loc,
-                    googlePlaceId: nil,
+                    applePlaceId: nil,
                     address: nil,
                     existingVenueId: nil
                 ))

@@ -40,6 +40,6 @@ final class LocationService: NSObject, CLLocationManagerDelegate, ObservableObje
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        print("LocationService error: \(error.localizedDescription)")
+        // Location error — coordinate stays at last known value
     }
 }

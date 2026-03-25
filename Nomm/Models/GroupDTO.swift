@@ -1,17 +1,31 @@
 import Foundation
 
-struct GroupDTO: Decodable, Identifiable, Hashable {
+struct GroupDTO: Identifiable, Hashable {
     let id: UUID
     let name: String
     let colorHex: String
     let inviteCode: String
     let createdBy: UUID?
+    let groupType: String  // "private", "school", "city" — future: discoverable groups
 
     enum CodingKeys: String, CodingKey {
         case id, name
         case colorHex   = "color_hex"
         case inviteCode = "invite_code"
         case createdBy  = "created_by"
+        case groupType  = "type"
+    }
+}
+
+extension GroupDTO: Decodable {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id         = try c.decode(UUID.self, forKey: .id)
+        name       = try c.decode(String.self, forKey: .name)
+        colorHex   = try c.decode(String.self, forKey: .colorHex)
+        inviteCode = try c.decode(String.self, forKey: .inviteCode)
+        createdBy  = try c.decodeIfPresent(UUID.self, forKey: .createdBy)
+        groupType  = (try? c.decode(String.self, forKey: .groupType)) ?? "private"
     }
 }
 
@@ -51,8 +65,24 @@ struct GroupFeedItem: Decodable, Identifiable {
     }
 }
 
+// MARK: - Reactions
+
+struct ReactionDTO: Codable, Identifiable {
+    let id: UUID
+    let captureId: UUID
+    let userId: UUID
+    let emoji: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case captureId = "capture_id"
+        case userId    = "user_id"
+        case emoji
+    }
+}
+
 /// A capture in the cross-group activity feed (includes photo + group associations).
-struct FeedCapture: Decodable, Identifiable {
+struct FeedCapture: Codable, Identifiable {
     let id: UUID
     let emojiRating: String?
     let note: String?

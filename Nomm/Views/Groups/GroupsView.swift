@@ -3,6 +3,7 @@ import SwiftUI
 struct GroupsView: View {
     @EnvironmentObject private var authViewModel: AuthViewModel
     @EnvironmentObject private var appNav: AppNavigation
+    @EnvironmentObject private var appDataStore: AppDataStore
     @StateObject private var viewModel = GroupViewModel()
 
     @State private var selectedGroupId: UUID? = nil
@@ -34,6 +35,10 @@ struct GroupsView: View {
                         } else if viewModel.feedCaptures.isEmpty && !viewModel.isFeedLoading {
                             feedEmpty
                         } else {
+                            if selectedGroupId == nil && trendingSpots.count >= 2 {
+                                trendingSpotsSection
+                                    .padding(.bottom, 8)
+                            }
                             feedContent
                         }
 
@@ -73,6 +78,12 @@ struct GroupsView: View {
         .fullScreenCover(item: $fullScreenPhoto) { photo in
             FullScreenPhotoView(url: photo.url)
         }
+        .onChange(of: appNav.groupFeedNeedsRefresh) { _, needs in
+            guard needs, let user = authViewModel.currentUser else { return }
+            appNav.groupFeedNeedsRefresh = false
+            viewModel.resetFeed()
+            Task { await viewModel.fetchFeedCaptures(userId: user.id, groupId: selectedGroupId) }
+        }
         .onChange(of: appNav.deepLinkJoinCode) { _, code in
             guard let code else { return }
             deepLinkCode = code
@@ -95,7 +106,7 @@ struct GroupsView: View {
             await viewModel.fetchGroups(userId: user.id)
             async let f: () = viewModel.fetchFeedCaptures(userId: user.id, groupId: nil)
             async let c: () = viewModel.fetchMemberCounts()
-            await (f, c)
+            _ = await (f, c)
         }
     }
 
@@ -117,7 +128,7 @@ struct GroupsView: View {
                     selectGroup(nil)
                 }
 
-                // Each group
+                // Each group (long-press for management)
                 ForEach(viewModel.groups) { group in
                     SwitcherCircle(
                         label: group.name,
@@ -129,6 +140,17 @@ struct GroupsView: View {
                             .foregroundStyle(.white)
                     } onTap: {
                         selectGroup(group.id)
+                    }
+                    .contextMenu {
+                        NavigationLink(value: group) {
+                            Label("Manage", systemImage: "gearshape")
+                        }
+                        Button {
+                            UIPasteboard.general.string = group.inviteCode
+                            nommHaptic(.light)
+                        } label: {
+                            Label("Copy invite code", systemImage: "doc.on.doc")
+                        }
                     }
                 }
 
@@ -174,6 +196,9 @@ struct GroupsView: View {
                 FeedCardView(
                     item: item,
                     groups: viewModel.groups,
+                    reactions: viewModel.reactions[item.id] ?? [],
+                    currentUserId: authViewModel.currentUser?.id,
+                    isFirstCapture: isFirstCapture(item),
                     onPhotoTap: { url in
                         fullScreenPhoto = PhotoURL(url: url)
                     },
@@ -181,6 +206,10 @@ struct GroupsView: View {
                         nommHaptic(.light)
                         appNav.jumpToCaptureId = item.id
                         appNav.selectedTab = 1
+                    },
+                    onReact: { emoji in
+                        guard let userId = authViewModel.currentUser?.id else { return }
+                        Task { await viewModel.toggleReaction(captureId: item.id, userId: userId, emoji: emoji) }
                     }
                 )
                 .onAppear {
@@ -358,6 +387,75 @@ struct GroupsView: View {
 
     // MARK: - Helpers
 
+    // MARK: - Trending Spots
+
+    private var trendingSpots: [(id: UUID, name: String, count: Int, emoji: String?)] {
+        let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
+        let recent = viewModel.feedCaptures.filter { $0.visitedAt >= cutoff }
+        var freq: [UUID: (name: String, count: Int, emoji: String?)] = [:]
+        for item in recent {
+            let vid = item.venue.id
+            if var e = freq[vid] { e.count += 1; freq[vid] = e }
+            else { freq[vid] = (name: item.venue.name, count: 1, emoji: item.emojiRating) }
+        }
+        return freq.map { (id: $0.key, name: $0.value.name, count: $0.value.count, emoji: $0.value.emoji) }
+            .sorted { $0.count > $1.count }
+            .prefix(5)
+            .map { $0 }
+    }
+
+    private var trendingSpotsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Trending")
+                    .font(.system(size: 15, weight: .black, design: .rounded))
+                Text("· last 30 days")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(trendingSpots, id: \.id) { spot in
+                        Button {
+                            nommHaptic(.light)
+                            // Find a capture at this venue and jump to it on the map
+                            if let capture = viewModel.feedCaptures.first(where: { $0.venue.id == spot.id }) {
+                                appNav.jumpToCaptureId = capture.id
+                                appNav.selectedTab = 1
+                            }
+                        } label: {
+                            VStack(spacing: 8) {
+                                if let r = spot.emoji, Int(r) != nil {
+                                    BitesDisplay(rating: r, size: 10)
+                                } else {
+                                    Text(spot.emoji ?? "\u{1F37D}\u{FE0F}")
+                                        .font(.system(size: 32))
+                                }
+                                Text(spot.name)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                Text("\(spot.count) \(spot.count == 1 ? "visit" : "visits")")
+                                    .font(.system(size: 11, weight: .black, design: .rounded))
+                                    .foregroundStyle(Color.nommOrange)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 14)
+                            .frame(width: 110)
+                            .background(Color(.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
     private func selectGroup(_ groupId: UUID?) {
         guard selectedGroupId != groupId else { return }
         nommHaptic(.light)
@@ -370,13 +468,25 @@ struct GroupsView: View {
         }
     }
 
+    /// Check if this capture is the first at its venue within the visible feed.
+    private func isFirstCapture(_ item: FeedCapture) -> Bool {
+        let venueId = item.venue.id
+        // Find all captures at this venue in the feed, sorted oldest first
+        let atVenue = viewModel.feedCaptures
+            .filter { $0.venue.id == venueId }
+            .sorted { $0.visitedAt < $1.visitedAt }
+        return atVenue.first?.id == item.id
+    }
+
     private func refresh() async {
         guard let user = authViewModel.currentUser else { return }
+        // Force sync from Supabase → AppDataStore
+        await appDataStore.forceSync(userId: user.id)
         await viewModel.fetchGroups(userId: user.id)
         viewModel.resetFeed()
         async let f: () = viewModel.fetchFeedCaptures(userId: user.id, groupId: selectedGroupId)
         async let c: () = viewModel.fetchMemberCounts()
-        await (f, c)
+        _ = await (f, c)
     }
 }
 
@@ -421,10 +531,31 @@ private struct SwitcherCircle<Icon: View>: View {
 private struct FeedCardView: View {
     let item: FeedCapture
     let groups: [GroupDTO]
+    let reactions: [ReactionDTO]
+    let currentUserId: UUID?
+    var isFirstCapture: Bool = false
     let onPhotoTap: (URL) -> Void
     let onVenueTap: () -> Void
+    let onReact: (String) -> Void  // now takes emoji parameter
 
     @State private var appeared = false
+    @State private var reactScale: CGFloat = 1.0
+
+    // Quick-react emoji options
+    private static let quickEmojis = ["\u{1F525}", "\u{1F60D}", "\u{1F924}", "\u{1F44F}", "\u{1F4AF}"]
+
+    private var myReaction: ReactionDTO? {
+        reactions.first { $0.userId == currentUserId }
+    }
+
+    /// Group reactions by emoji, sorted by count
+    private var groupedReactions: [(emoji: String, count: Int)] {
+        var freq: [String: Int] = [:]
+        for r in reactions { freq[r.emoji, default: 0] += 1 }
+        return freq
+            .map { (emoji: $0.key, count: $0.value) }
+            .sorted { $0.count > $1.count }
+    }
 
     private var group: GroupDTO? {
         guard let gid = item.captureGroups.first?.groupId else { return nil }
@@ -449,6 +580,14 @@ private struct FeedCardView: View {
                         Text(nommRelativeTimestamp(item.visitedAt))
                             .font(.caption)
                             .foregroundStyle(.tertiary)
+                        if Date().timeIntervalSince(item.visitedAt) < 3_600 {
+                            Text("NEW")
+                                .font(.system(size: 9, weight: .black, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.nommOrange, in: Capsule())
+                        }
                     }
 
                     if let group {
@@ -481,22 +620,31 @@ private struct FeedCardView: View {
                 .padding(.bottom, 10)
             }
 
-            // Venue name (tappable → map) + emoji
-            HStack(spacing: 8) {
-                Button(action: onVenueTap) {
+            // Venue name + emoji + first badge (all tappable → map)
+            Button(action: onVenueTap) {
+                HStack(spacing: 8) {
                     Text(item.venue.name)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(Color.nommOrange)
                         .lineLimit(1)
-                }
-                .buttonStyle(.plain)
 
-                if let emoji = item.emojiRating {
-                    Text(emoji).font(.title2)
-                }
+                    if isFirstCapture {
+                        Text("FIRST")
+                            .font(.system(size: 9, weight: .black, design: .rounded))
+                            .foregroundStyle(Color(hex: "FFD700"))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(hex: "FFD700").opacity(0.15), in: Capsule())
+                    }
 
-                Spacer()
+                    if let rating = item.emojiRating {
+                        BitesDisplay(rating: rating, size: 8)
+                    }
+
+                    Spacer()
+                }
             }
+            .buttonStyle(.plain)
             .padding(.horizontal, 14)
 
             // Note
@@ -508,7 +656,63 @@ private struct FeedCardView: View {
                     .padding(.top, 4)
             }
 
-            Spacer().frame(height: 14)
+            // Reaction row: grouped emoji bubbles + quick-react menu
+            HStack(spacing: 6) {
+                // Show existing grouped reactions
+                ForEach(groupedReactions, id: \.emoji) { group in
+                    let isMine = reactions.contains { $0.emoji == group.emoji && $0.userId == currentUserId }
+                    Button {
+                        nommHaptic(.light)
+                        animateReact()
+                        onReact(group.emoji)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(group.emoji)
+                                .font(.system(size: 14))
+                                .scaleEffect(reactScale)
+                            Text("\(group.count)")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundStyle(isMine ? Color.nommOrange : .secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(isMine ? Color.nommOrange.opacity(0.15) : Color(.tertiarySystemBackground))
+                        .clipShape(Capsule())
+                        .overlay {
+                            if isMine {
+                                Capsule().strokeBorder(Color.nommOrange.opacity(0.4), lineWidth: 1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Quick-react button (menu with emoji options)
+                Menu {
+                    ForEach(Self.quickEmojis, id: \.self) { emoji in
+                        Button {
+                            nommHaptic(.light)
+                            animateReact()
+                            onReact(emoji)
+                        } label: {
+                            Text(emoji)
+                        }
+                    }
+                } label: {
+                    Image(systemName: reactions.isEmpty ? "face.smiling" : "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color(.tertiarySystemBackground))
+                        .clipShape(Circle())
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+
+            Spacer().frame(height: 10)
         }
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -517,6 +721,17 @@ private struct FeedCardView: View {
         .onAppear {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.75)) {
                 appeared = true
+            }
+        }
+    }
+
+    private func animateReact() {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.5)) {
+            reactScale = 1.3
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            withAnimation(.spring(response: 0.2, dampingFraction: 0.6)) {
+                reactScale = 1.0
             }
         }
     }
@@ -581,8 +796,7 @@ private struct FullScreenPhotoView: View {
             }
         }
         .task {
-            let screenWidth = await MainActor.run { UIScreen.main.bounds.width }
-            image = try? await ImageCache.shared.load(url, diameter: screenWidth)
+            image = try? await ImageCache.shared.load(url)
         }
     }
 }

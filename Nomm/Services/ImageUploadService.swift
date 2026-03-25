@@ -88,7 +88,9 @@ actor ImageUploadService {
         opts.contentType = "image/jpeg"
         opts.upsert = true
         try await client.storage.from("avatars").upload(path, data: data, options: opts)
-        return try client.storage.from("avatars").getPublicURL(path: path).absoluteString
+        // Append timestamp to bust CDN/client caches on re-upload
+        let baseUrl = try client.storage.from("avatars").getPublicURL(path: path).absoluteString
+        return "\(baseUrl)?v=\(Int(Date().timeIntervalSince1970))"
     }
 }
 

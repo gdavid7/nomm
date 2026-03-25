@@ -46,9 +46,29 @@ struct MainTabView: View {
 
                 // ── Custom tab bar ─────────────────────────────────────────────
                 SnapTabBar(selection: $appNav.selectedTab, onReselect: handleReselect)
+
+                // ── Network error toast ───────────────────────────────────────
+                if let toast = appNav.toastMessage {
+                    VStack {
+                        NommToast(message: toast)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 60)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .onAppear {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                                    withAnimation(.easeOut(duration: 0.3)) {
+                                        appNav.toastMessage = nil
+                                    }
+                                }
+                            }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
             }
         }
         .ignoresSafeArea(.keyboard)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: appNav.toastMessage)
     }
 
     // MARK: - Tab pages
@@ -169,10 +189,35 @@ private struct SnapTabBar: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(items[index].title)
+                .accessibilityAddTraits(selection == index ? .isSelected : [])
             }
         }
         .padding(.top, 10)
         .padding(.bottom, 2)
         .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
+    }
+}
+
+// MARK: - Lightweight network error toast
+
+private struct NommToast: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.nommOrange)
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: 4)
     }
 }

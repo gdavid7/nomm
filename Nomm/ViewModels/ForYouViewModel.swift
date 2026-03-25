@@ -74,7 +74,7 @@ final class ForYouViewModel: ObservableObject {
                 .value
             captures = results
         } catch {
-            print("ForYou fetch error: \(error)")
+            // ForYou fetch failed — tab shows empty state
         }
     }
 }

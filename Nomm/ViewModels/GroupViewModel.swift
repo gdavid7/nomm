@@ -14,10 +14,36 @@ final class GroupViewModel: ObservableObject {
     @Published var memberCounts: [UUID: Int] = [:]
     @Published var isFeedLoading = false
     @Published var hasMoreFeed = false
+    @Published var reactions: [UUID: [ReactionDTO]] = [:]
     private var feedPage = 0
     private let pageSize = 20
 
     private let client = SupabaseService.shared.client
+
+    // MARK: - Feed disk cache
+
+    static let feedCacheURL: URL = {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("nomm_feed_cache.json")
+    }()
+
+    private func loadFeedFromDisk() -> [FeedCapture] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: Self.feedCacheURL),
+              let items = try? decoder.decode([FeedCapture].self, from: data) else { return [] }
+        return items
+    }
+
+    private func saveFeedToDisk(_ items: [FeedCapture]) {
+        let url = Self.feedCacheURL
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(items) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
 
     // MARK: - Fetch user's groups
 
@@ -31,7 +57,7 @@ final class GroupViewModel: ObservableObject {
             }
             let rows: [Row] = try await client
                 .from("group_members")
-                .select("group:group_id(id, name, color_hex, invite_code, created_by)")
+                .select("group:group_id(id, name, color_hex, invite_code, created_by, type)")
                 .eq("user_id", value: userId)
                 .execute()
                 .value
@@ -83,7 +109,7 @@ final class GroupViewModel: ObservableObject {
         let normalised = code.trimmingCharacters(in: .whitespaces).uppercased()
         let matches: [GroupDTO] = try await client
             .from("groups")
-            .select("id, name, color_hex, invite_code, created_by")
+            .select("id, name, color_hex, invite_code, created_by, type")
             .eq("invite_code", value: normalised)
             .limit(1)
             .execute()
@@ -148,6 +174,28 @@ final class GroupViewModel: ObservableObject {
         groups.removeAll { $0.id == groupId }
     }
 
+    // MARK: - Admin: remove member
+
+    func removeMember(groupId: UUID, userId: UUID) async throws {
+        try await client
+            .from("group_members")
+            .delete()
+            .eq("group_id", value: groupId)
+            .eq("user_id", value: userId)
+            .execute()
+        members.removeAll { $0.user.id == userId }
+    }
+
+    // MARK: - Admin: update group
+
+    func updateGroup(groupId: UUID, name: String?, colorHex: String?) async throws {
+        var updates: [String: String] = [:]
+        if let name { updates["name"] = name }
+        if let colorHex { updates["color_hex"] = colorHex }
+        guard !updates.isEmpty else { return }
+        try await client.from("groups").update(updates).eq("id", value: groupId).execute()
+    }
+
     // MARK: - Activity feed
 
     func fetchFeed(groupId: UUID) async {
@@ -190,6 +238,12 @@ final class GroupViewModel: ObservableObject {
     // MARK: - Cross-group activity feed
 
     func fetchFeedCaptures(userId: UUID, groupId: UUID?) async {
+        // Pre-populate from disk so the UI shows stale content immediately
+        if groupId == nil && feedCaptures.isEmpty {
+            let cached = loadFeedFromDisk()
+            if !cached.isEmpty { feedCaptures = cached }
+        }
+
         isFeedLoading = true
         defer { isFeedLoading = false }
 
@@ -231,6 +285,10 @@ final class GroupViewModel: ObservableObject {
             var seen = Set<UUID>()
             feedCaptures = items.filter { seen.insert($0.id).inserted }
             hasMoreFeed = items.count >= pageSize
+            // Cache the "All" feed to disk for instant next-launch display
+            if groupId == nil { saveFeedToDisk(feedCaptures) }
+            // Fetch reactions for visible captures
+            await fetchReactions(for: feedCaptures.map { $0.id })
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -279,6 +337,7 @@ final class GroupViewModel: ObservableObject {
             feedCaptures.append(contentsOf: unique)
             feedPage = nextPage
             hasMoreFeed = items.count >= pageSize
+            await fetchReactions(for: unique.map { $0.id })
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -288,6 +347,52 @@ final class GroupViewModel: ObservableObject {
         feedCaptures = []
         feedPage = 0
         hasMoreFeed = false
+        reactions = [:]
+    }
+
+    // MARK: - Reactions
+
+    func fetchReactions(for captureIds: [UUID]) async {
+        guard !captureIds.isEmpty else { return }
+        let rows: [ReactionDTO]? = try? await client
+            .from("reactions")
+            .select("id, capture_id, user_id, emoji")
+            .in("capture_id", values: captureIds)
+            .execute()
+            .value
+        guard let rows else { return }
+        var grouped: [UUID: [ReactionDTO]] = [:]
+        for r in rows { grouped[r.captureId, default: []].append(r) }
+        reactions.merge(grouped) { _, new in new }
+    }
+
+    func toggleReaction(captureId: UUID, userId: UUID, emoji: String = "\u{1F525}") async {
+        // If user already reacted with this exact emoji, remove it (toggle off)
+        if let existing = reactions[captureId]?.first(where: { $0.userId == userId && $0.emoji == emoji }) {
+            reactions[captureId]?.removeAll { $0.id == existing.id }
+            _ = try? await client.from("reactions").delete().eq("id", value: existing.id).execute()
+        } else {
+            // Remove any previous reaction by this user on this capture (one emoji per user per capture)
+            if let existing = reactions[captureId]?.first(where: { $0.userId == userId }) {
+                reactions[captureId]?.removeAll { $0.id == existing.id }
+                _ = try? await client.from("reactions").delete().eq("id", value: existing.id).execute()
+            }
+            // Add new reaction optimistically
+            let newId = UUID()
+            let reaction = ReactionDTO(id: newId, captureId: captureId, userId: userId, emoji: emoji)
+            reactions[captureId, default: []].append(reaction)
+            struct InsertRow: Encodable {
+                let id: UUID, captureId: UUID, userId: UUID, emoji: String
+                enum CodingKeys: String, CodingKey {
+                    case id, emoji
+                    case captureId = "capture_id"
+                    case userId    = "user_id"
+                }
+            }
+            _ = try? await client.from("reactions")
+                .insert(InsertRow(id: newId, captureId: captureId, userId: userId, emoji: emoji))
+                .execute()
+        }
     }
 
     // MARK: - Member counts (for management section)
@@ -329,7 +434,7 @@ final class GroupViewModel: ObservableObject {
             }
         }
         let rows = captures.map { CaptureGroupRow(captureId: $0.id, groupId: groupId) }
-        try? await client.from("capture_groups").upsert(rows, ignoreDuplicates: true).execute()
+        _ = try? await client.from("capture_groups").upsert(rows, ignoreDuplicates: true).execute()
     }
 
     private static func generateInviteCode() -> String {

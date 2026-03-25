@@ -19,7 +19,7 @@ struct SignInView: View {
                     .foregroundStyle(Color.nommOrange)
                     .scaleEffect(logoScale)
                     .opacity(logoOpacity)
-                Text("see where your friends ate last night.")
+                Text("connecting bite by bite")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .opacity(taglineOpacity)
@@ -92,3 +92,4 @@ struct AppleSignInButton: UIViewRepresentable {
         @objc func tapped() { action() }
     }
 }
+

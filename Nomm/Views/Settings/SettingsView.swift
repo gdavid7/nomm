@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var authViewModel: AuthViewModel
+    @EnvironmentObject private var appDataStore: AppDataStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var username = ""
@@ -15,18 +16,10 @@ struct SettingsView: View {
     @State private var isUploadingAvatar = false
     @State private var showModerationError = false
 
-    // MARK: - Username validation (mirrors UsernameSetupView)
+    // MARK: - Username validation
 
     private var validationError: String? {
-        let t = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return nil }
-        if t.count < 3 { return "Must be at least 3 characters" }
-        if t.count > 20 { return "Must be 20 characters or fewer" }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
-        if t.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            return "Letters, numbers, and underscores only"
-        }
-        return nil
+        UsernameValidator.validate(username)
     }
 
     private var saveDisabled: Bool {
@@ -166,7 +159,7 @@ struct SettingsView: View {
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .onChange(of: username) { _, new in
-                    if new.count > 20 { username = String(new.prefix(20)) }
+                    username = UsernameValidator.clamp(new)
                 }
 
             if let error = validationError {
@@ -227,6 +220,7 @@ struct SettingsView: View {
     private var signOutButton: some View {
         Button {
             nommHaptic(.medium)
+            Task { await appDataStore.clearAll() }
             authViewModel.signOut()
             dismiss()
         } label: {
@@ -262,10 +256,10 @@ struct SettingsView: View {
             .first,
               let rootVC = windowScene.windows.first?.rootViewController else { return }
 
-        let items: [Any] = [
-            "Check out Nomm - see where your friends eat!",
-            URL(string: "https://apps.apple.com/app/nomm")!
-        ]
+        var items: [Any] = ["Check out Nomm — connecting bite by bite!"]
+        if let url = URL(string: "https://apps.apple.com/app/nomm") {
+            items.append(url)
+        }
         let ac = UIActivityViewController(activityItems: items, applicationActivities: nil)
         rootVC.present(ac, animated: true)
     }

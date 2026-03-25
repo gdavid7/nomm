@@ -121,17 +121,8 @@ final class AuthViewModel: ObservableObject {
               let session = try? await client.auth.session else { return }
 
         // Format validation
-        if trimmed.count < 3 {
-            errorMessage = "Username must be at least 3 characters"
-            return
-        }
-        if trimmed.count > 20 {
-            errorMessage = "Username must be 20 characters or fewer"
-            return
-        }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
-        if trimmed.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            errorMessage = "Letters, numbers, and underscores only"
+        if let validationError = UsernameValidator.validate(trimmed) {
+            errorMessage = validationError
             return
         }
 
@@ -178,12 +169,20 @@ final class AuthViewModel: ObservableObject {
 
     func updateAvatar(_ image: UIImage) async throws {
         guard let user = currentUser else { return }
+        // Invalidate old cached avatar before uploading new one
+        if let oldUrl = user.avatarUrl, let url = URL(string: oldUrl) {
+            await ImageCache.shared.invalidate(url)
+        }
         let url = try await ImageUploadService.shared.uploadAvatar(image, userId: user.id)
         try await client
             .from("users")
             .update(["avatar_url": url])
             .eq("id", value: user.id)
             .execute()
+        // Bust cache for the new URL too (same path, upserted content)
+        if let newUrl = URL(string: url) {
+            await ImageCache.shared.invalidate(newUrl)
+        }
         currentUser?.avatarUrl = url
     }
 

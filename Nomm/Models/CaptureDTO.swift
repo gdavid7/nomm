@@ -3,7 +3,7 @@ import CoreLocation
 
 // MARK: - Group membership on a capture
 
-struct CaptureGroupDTO: Decodable {
+struct CaptureGroupDTO: Codable {
     let groupId: UUID
     enum CodingKeys: String, CodingKey {
         case groupId = "group_id"
@@ -12,13 +12,13 @@ struct CaptureGroupDTO: Decodable {
 
 // MARK: - Raw Supabase DTOs
 
-struct VenueEmbed: Decodable, Identifiable {
+struct VenueEmbed: Codable, Identifiable {
     let id: UUID
     let name: String
     let latitude: Double
     let longitude: Double
     let address: String?
-    let photoUrl: String?     // venues.photo_url (Google Places cached photo)
+    let photoUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, latitude, longitude, address
@@ -26,7 +26,7 @@ struct VenueEmbed: Decodable, Identifiable {
     }
 }
 
-struct UserEmbed: Decodable, Identifiable {
+struct UserEmbed: Codable, Identifiable {
     let id: UUID
     let username: String
     let avatarUrl: String?
@@ -75,13 +75,13 @@ struct CapturePin: Identifiable {
     let username: String
     let avatarUrl: String?
     let venueName: String
-    var venuePhotoUrl: String?   // cached Google Places photo for this venue
+    var venuePhotoUrl: String?
     let emojiRating: String?
     let visitedAt: Date
     let groupIds: [UUID]
     let venueAddress: String?
     let note: String?
-    let photoUrl: String?        // capture-specific user photo
+    let photoUrl: String?
 }
 
 extension CapturePin {
